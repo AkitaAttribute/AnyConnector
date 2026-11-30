@@ -16,9 +16,9 @@ Configure OpenAI Secure MCP Tunnel to launch the executable as a stdio upstream 
 
 ## Tools
 
-system_info, start_job, job_output, stop_job, forget_job, list_files, read_file, write_file, check_update. Jobs have no execution deadline. Output and file transfers are chunked. File operations are scoped to a workspace. Programs must be locally configured. Programs themselves are not sandboxed; they run as the launching user. No privilege escalation or hidden startup persistence.
+system_info, start_job, job_output, stop_job, forget_job, list_files, read_file, write_file, check_update, stage_update. Jobs have no execution deadline. Output and file transfers are chunked. File operations are scoped to a workspace. Programs must be locally configured. Programs themselves are not sandboxed; they run as the launching user. No privilege escalation or hidden startup persistence.
 
-check_update reports the official GitHub release and installer metadata. Replacing the installed executable currently requires owner installation of the package; unattended self-replacement is not implemented. Shut down the connector before replacing it.
+check_update reports the official GitHub release and installer metadata. stage_update selects the matching platform installer from the fixed repository's stable releases, verifies GitHub's SHA-256 asset digest, and stages it outside the transfer workspace. Stop the connector and install the staged package locally. The connector does not silently execute installers or elevate privileges. An official release must exist for staging to work.
 
 ## Development
 

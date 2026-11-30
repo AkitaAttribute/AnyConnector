@@ -8,6 +8,9 @@ import tempfile
 import threading
 import uuid
 import json
+import hashlib
+import re
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -122,9 +125,7 @@ def write_file(path: str, data_base64: str, offset: int = 0, overwrite: bool = F
         f.write(data)
     return {"next_offset": offset + len(data)}
 
-@mcp.tool()
-def check_update() -> dict:
-    """Check the official GitHub repository for an available release."""
+def latest_release():
     req = urllib.request.Request(
         "https://api.github.com/repos/AkitaAttribute/AnyConnector/releases/latest",
         headers={"User-Agent": "AnyConnector", "Accept": "application/vnd.github+json"})
@@ -133,10 +134,84 @@ def check_update() -> dict:
             release = json.load(response)
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
-            return {"installed": VERSION, "latest": None}
+            return None
         raise
+    return release
+
+@mcp.tool()
+def check_update() -> dict:
+    """Check the official GitHub repository for an available release."""
+    release = latest_release()
+    if release is None:
+        return {"installed": VERSION, "latest": None}
     return {"installed": VERSION, "latest": release["tag_name"], "url": release["html_url"],
             "assets": [{"name": a["name"], "size": a["size"], "digest": a.get("digest")} for a in release["assets"]]}
+
+def installer_name():
+    system, arch = platform.system(), platform.machine().lower()
+    if system == "Windows" and arch in ("amd64", "x86_64"):
+        return "AnyConnector-windows-x64-setup.exe"
+    if system == "Darwin":
+        if arch in ("arm64", "aarch64"):
+            return "AnyConnector-macos-arm64.pkg"
+        if arch == "x86_64":
+            return "AnyConnector-macos-x64.pkg"
+    if system == "Linux" and arch in ("amd64", "x86_64"):
+        os_release = platform.freedesktop_os_release()
+        ids = (os_release.get("ID", "") + " " + os_release.get("ID_LIKE", "")).split()
+        if "debian" in ids or "ubuntu" in ids:
+            return "AnyConnector-ubuntu-x64.deb"
+        if any(i in ids for i in ("rhel", "fedora", "rocky", "almalinux", "centos")):
+            return "anyconnector-*.x86_64.rpm"
+    raise ValueError("No compatible installer for this platform")
+
+def stage_release(release, pattern):
+    import fnmatch
+    assets = [a for a in release["assets"] if fnmatch.fnmatchcase(a["name"], pattern)]
+    if len(assets) != 1:
+        raise ValueError("Expected exactly one matching official installer")
+    asset = assets[0]
+    digest = asset.get("digest") or ""
+    if not re.fullmatch(r"sha256:[a-f0-9]{64}", digest):
+        raise ValueError("No valid SHA-256 digest available")
+    tag = release["tag_name"]
+    if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
+        raise ValueError("Only stable version tags are supported")
+    if tuple(map(int, tag[1:].split("."))) <= tuple(map(int, VERSION.split("."))):
+        return {"installed": VERSION, "latest": tag, "status": "up_to_date"}
+    name = asset["name"]
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", name):
+        raise ValueError("Invalid installer filename")
+    url = "https://github.com/AkitaAttribute/AnyConnector/releases/download/" + tag + "/" + name
+    if asset["browser_download_url"] != url:
+        raise ValueError("Unexpected release download origin")
+    folder = Path.home() / ".anyconnector" / "updates" / tag
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / name
+    fd, temporary = tempfile.mkstemp(dir=folder, suffix=".partial")
+    checksum = hashlib.sha256()
+    try:
+        with os.fdopen(fd, "wb") as f:
+            with urllib.request.urlopen(url) as response:
+                while chunk := response.read(1024 * 1024):
+                    checksum.update(chunk)
+                    f.write(chunk)
+        if checksum.hexdigest() != digest[7:]:
+            raise ValueError("Installer checksum mismatch")
+        os.replace(temporary, target)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+    return {"installed": VERSION, "latest": tag, "status": "staged",
+            "path": str(target), "sha256": checksum.hexdigest(),
+            "next_step": "Stop the connector and install the verified package locally."}
+
+@mcp.tool()
+def stage_update() -> dict:
+    """Download and verify the official release installer for local owner installation."""
+    release = latest_release()
+    if release is None:
+        return {"installed": VERSION, "latest": None, "status": "no_release"}
+    return stage_release(release, installer_name())
 
 def main():
     global workspace
