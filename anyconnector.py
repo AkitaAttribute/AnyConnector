@@ -5,7 +5,6 @@ import os
 import platform
 import subprocess
 import sys
-import shutil
 import tempfile
 import threading
 import uuid
@@ -18,7 +17,7 @@ from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 mcp = FastMCP("AnyConnector")
 workspace = Path.home() / "AnyConnectorWorkspace"
 programs = {}
@@ -97,13 +96,52 @@ def installation_info() -> dict:
     result["installation_requires_elevation"] = result.pop("requires_elevation")
     return result
 
+
+def settings_path():
+    # Owner preference is deliberately separate from the file transfer workspace.
+    return Path.home() / ".anyconnector" / "settings.json"
+
+def load_settings():
+    try:
+        value = json.loads(settings_path().read_text(encoding="utf-8"))
+        return {"auto_update": isinstance(value, dict) and value.get("auto_update") is True}
+    except (OSError, ValueError):
+        return {"auto_update": False}
+
+def save_auto_update(enabled):
+    path = settings_path()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".settings-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({"auto_update": bool(enabled)}, f, indent=2)
+            f.write("\n")
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+@mcp.tool()
+def update_settings() -> dict:
+    """Read the local owner's update preference and automatic application support."""
+    info = installation_info()
+    auto = load_settings()["auto_update"]
+    return {"auto_update": auto, "scope": info["scope"],
+            "automatic_application_supported": automatic_application_supported(info),
+            "apply_on": "next_connector_launch",
+            "setting_command": "AnyConnector --auto-update on or off (local terminal)"}
+
+def automatic_application_supported(info):
+    # Do not silently launch an installer requiring administrative privileges.
+    return (info["scope"] == "user" and info["process_elevated"] is False
+            and platform.system() in ("Linux", "Darwin", "Windows"))
+
 @mcp.tool()
 def system_info() -> dict:
     """Return platform and locally configured tools."""
     return {"version": VERSION, "system": platform.system(),
             "architecture": platform.machine(), "release": platform.release(),
             "workspace": str(workspace), "programs": sorted(programs),
-            "installation": installation_info()}
+            "installation": installation_info(), "auto_update": load_settings()["auto_update"]}
 
 @mcp.tool()
 def start_job(program: str, arguments: list[str], cwd: str = ".") -> dict:
@@ -313,7 +351,11 @@ def request_update() -> dict:
                       {"status": "no_release", "installed": VERSION})
             result["installation"] = info
             if result["status"] == "staged":
-                result["next_step"] = "Run AnyConnector --apply-update in a local terminal to review and install."
+                result["auto_update"] = load_settings()["auto_update"]
+                if result["auto_update"] and automatic_application_supported(info):
+                    result["next_step"] = "Verified update will be applied automatically on the next connector launch."
+                else:
+                    result["next_step"] = "Run AnyConnector --apply-update in a local terminal to review and install."
         except Exception as exc:
             result = {"status": "failed", "error": str(exc), "installation": info}
         with lock:
@@ -326,6 +368,64 @@ def update_status(request_id: str) -> dict:
     """Get the status of an asynchronous release staging request."""
     with lock:
         return dict(update_requests[request_id])
+
+def install_user_binary(package, target, expected_digest):
+    """Replace a Unix user installation atomically after verifying the staged bytes."""
+    fd, name = tempfile.mkstemp(dir=target.parent, prefix=".anyconnector-update-")
+    try:
+        digest = hashlib.sha256()
+        with os.fdopen(fd, "wb") as destination, package.open("rb") as source:
+            while chunk := source.read(1024 * 1024):
+                digest.update(chunk)
+                destination.write(chunk)
+            destination.flush()
+            os.fsync(destination.fileno())
+        if digest.hexdigest() != expected_digest:
+            raise ValueError("Staged installer changed before application")
+        os.chmod(name, 0o755)
+        os.replace(name, target)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+def automatic_startup_update():
+    """Apply opted-in official releases before accepting any MCP requests."""
+    if not load_settings()["auto_update"]:
+        return False
+    info = installation_info()
+    if not automatic_application_supported(info):
+        return False
+    try:
+        release = latest_release()
+        if release is None:
+            return False
+        result = stage_release(release, installer_name(info["scope"]))
+        if result["status"] != "staged":
+            return False
+        package = Path(result["path"])
+        if platform.system() == "Windows":
+            # The installed executable is locked while running on Windows.
+            # The standard installer can proceed after this startup process exits.
+            with package.open("rb") as f:
+                if hashlib.file_digest(f, "sha256").hexdigest() != result["sha256"]:
+                    raise ValueError("Staged installer changed before application")
+            subprocess.Popen([str(package), "/CURRENTUSER", "/SILENT", "/NORESTART",
+                              "/NORESTARTAPPLICATIONS", "/LOG"],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL,
+                             creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP)
+            print("AnyConnector update installer started; reconnect after it completes.", file=sys.stderr)
+            return True
+        target = Path(info["path"])
+        install_user_binary(package, target, result["sha256"])
+        print("AnyConnector updated; restarting with the new executable.", file=sys.stderr)
+        # PyInstaller 6 requires resetting its environment when replacing itself.
+        env = os.environ.copy()
+        env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+        os.execve(str(target), [str(target), *sys.argv[1:]], env)
+    except Exception as exc:
+        print("Automatic update deferred: " + str(exc), file=sys.stderr)
+    return False
+
 
 def local_apply_update():
     """Owner-invoked update; no remote installer execution or privilege elevation."""
@@ -343,7 +443,7 @@ def local_apply_update():
         return
     package = Path(result["path"])
     print("Update:", result["latest"], "scope:", scope, "verified package:", package)
-    if input("Stop other AnyConnector instances, then type INSTALL to continue: ") != "INSTALL":
+    if not (load_settings()["auto_update"] and automatic_application_supported(info)) and input("Stop other AnyConnector instances, then type INSTALL to continue: ") != "INSTALL":
         print("Installation cancelled.")
         return
     system = platform.system()
@@ -354,14 +454,7 @@ def local_apply_update():
         return
     if scope == "user":
         target = Path(info["path"])
-        fd, name = tempfile.mkstemp(dir=target.parent, prefix=".anyconnector-update-")
-        os.close(fd)
-        try:
-            shutil.copyfile(package, name)
-            os.chmod(name, 0o755)
-            os.replace(name, target)
-        finally:
-            Path(name).unlink(missing_ok=True)
+        install_user_binary(package, target, result["sha256"])
         print("Updated. Restart the connector.")
         return
     if system == "Darwin":
@@ -385,9 +478,17 @@ def main():
     p.add_argument("--version", action="version", version=VERSION)
     p.add_argument("--installation-info", action="store_true")
     p.add_argument("--apply-update", action="store_true")
+    p.add_argument("--auto-update", choices=("on", "off", "status"))
     p.add_argument("--workspace", type=Path, default=workspace)
     p.add_argument("--program", action="append", default=[], metavar="NAME=ABSOLUTE_PATH")
     args = p.parse_args()
+    if args.auto_update:
+        if args.auto_update != "status":
+            if not sys.stdin.isatty():
+                p.error("Change auto-update in a local interactive terminal.")
+            save_auto_update(args.auto_update == "on")
+        print(json.dumps(update_settings(), indent=2))
+        return
     if args.installation_info:
         print(json.dumps(installation_info(), indent=2))
         return
@@ -402,6 +503,8 @@ def main():
         if not sep or not name or not path.is_absolute() or not path.is_file():
             p.error("--program requires NAME=ABSOLUTE_PATH to an existing executable")
         programs[name] = str(path.resolve())
+    if automatic_startup_update():
+        return
     mcp.run(transport="stdio")
 
 if __name__ == "__main__":

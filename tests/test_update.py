@@ -8,8 +8,8 @@ import anyconnector as ac
 
 class UpdateTests(unittest.TestCase):
     def fixture(self, digest):
-        return {"tag_name":"v0.3.0","assets":[{"name":"test.pkg","digest":digest,
-          "browser_download_url":"https://github.com/AkitaAttribute/AnyConnector/releases/download/v0.3.0/test.pkg"}]}
+        return {"tag_name":"v0.4.0","assets":[{"name":"test.pkg","digest":digest,
+          "browser_download_url":"https://github.com/AkitaAttribute/AnyConnector/releases/download/v0.4.0/test.pkg"}]}
 
     def test_stage(self):
         payload = b"test package"
