@@ -45,6 +45,7 @@ jobs:
           dist/AnyConnector --version
           mkdir -p packages root/usr/local/bin
           install -m 755 dist/AnyConnector root/usr/local/bin/AnyConnector
+          install -m 755 dist/AnyConnector "packages/AnyConnector-${{ matrix.target }}-user"
           pkgbuild --root root --identifier com.anyconnector.cli --version 0.1.0 --install-location / "packages/AnyConnector-${{ matrix.target }}.pkg"
       - name: Debian installer
         if: runner.os == 'Linux'
@@ -53,6 +54,7 @@ jobs:
           mkdir -p packages root/DEBIAN root/usr/local/bin
           install -m 755 dist/AnyConnector root/usr/local/bin/AnyConnector
           printf 'Package: anyconnector\nVersion: 0.1.0\nArchitecture: amd64\nMaintainer: AnyConnector\nDescription: Owner-operated MCP development server\n' > root/DEBIAN/control
+          install -m 755 dist/AnyConnector packages/AnyConnector-ubuntu-x64-user
           dpkg-deb --build --root-owner-group root packages/AnyConnector-ubuntu-x64.deb
       - uses: actions/upload-artifact@v4
         with:
@@ -76,6 +78,7 @@ jobs:
           cp packaging/anyconnector.spec "$HOME/rpmbuild/SPECS/"
           rpmbuild -bb "$HOME/rpmbuild/SPECS/anyconnector.spec"
           cp "$HOME"/rpmbuild/RPMS/x86_64/*.rpm packages/
+          install -m 755 dist/AnyConnector packages/AnyConnector-rhel9-x64-user
       - uses: actions/upload-artifact@v4
         with:
           name: rhel9-x64

@@ -4,7 +4,7 @@ Python MCP development connector for owner-operated test machines. Foreground st
 
 ## Install without Python
 
-Download an artifact from a successful [Build installers run](https://github.com/AkitaAttribute/AnyConnector/actions) or a tagged release. Windows: run the per-user setup EXE. macOS: open the PKG. Ubuntu/Debian: install the DEB with apt. Rocky/Alma/RHEL 9: install the RPM with dnf. Packages are initially unsigned. Windows and Linux are x64; macOS supports x64 and arm64. Unix executables install at /usr/local/bin/AnyConnector.
+Download an artifact from a successful [Build installers run](https://github.com/AkitaAttribute/AnyConnector/actions) or a tagged release. Windows: run the setup EXE and select current user or all users. macOS: open the PKG. Ubuntu/Debian: install the DEB with apt. Rocky/Alma/RHEL 9: install the RPM with dnf. Packages are initially unsigned. Windows and Linux are x64; macOS supports x64 and arm64. System-wide Unix packages install at /usr/local/bin/AnyConnector. For a per-user Unix install, download the matching -user standalone binary, create ~/.local/bin, and install it there as AnyConnector with executable permission.
 
 ## Run from source
 
@@ -16,9 +16,9 @@ Configure OpenAI Secure MCP Tunnel to launch the executable as a stdio upstream 
 
 ## Tools
 
-system_info, start_job, job_output, stop_job, forget_job, list_files, read_file, write_file, check_update, stage_update. Jobs have no execution deadline. Output and file transfers are chunked. File operations are scoped to a workspace. Programs must be locally configured. Programs themselves are not sandboxed; they run as the launching user. No privilege escalation or hidden startup persistence.
+system_info, installation_info, start_job, job_output, stop_job, forget_job, list_files, read_file, write_file, check_update, stage_update, request_update, update_status. Jobs have no execution deadline. Output and file transfers are chunked. File operations are scoped to a workspace. Programs must be locally configured. Programs themselves are not sandboxed; they run as the launching user. No privilege escalation or hidden startup persistence.
 
-check_update reports the official GitHub release and installer metadata. stage_update selects the matching platform installer from the fixed repository's stable releases, verifies GitHub's SHA-256 asset digest, and stages it outside the transfer workspace. Stop the connector and install the staged package locally. The connector does not silently execute installers or elevate privileges. An official release must exist for staging to work.
+check_update reports the official GitHub release and installer metadata. stage_update selects the matching platform installer from the fixed repository's stable releases, verifies GitHub's SHA-256 asset digest, and stages it outside the transfer workspace. request_update stages asynchronously; update_status reports progress and results. installation_info reports user/system/source/unknown, executable path, confidence, installer type, process elevation and Unix UID. The updater chooses the release asset based on the installed scope, not the process privilege. After a remote update request, run AnyConnector --apply-update in a local terminal to review the verified package and confirm installation. Windows opens the interactive installer in the original install mode; Unix per-user binaries are replaced atomically; system packages use their normal local package managers and sudo if needed. Restart the connector after installation. An official release must exist for staging to work. Connector registration remains separate.
 
 ## Development
 

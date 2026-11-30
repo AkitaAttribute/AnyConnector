@@ -4,6 +4,8 @@ import base64
 import os
 import platform
 import subprocess
+import sys
+import shutil
 import tempfile
 import threading
 import uuid
@@ -21,6 +23,7 @@ mcp = FastMCP("AnyConnector")
 workspace = Path.home() / "AnyConnectorWorkspace"
 programs = {}
 jobs = {}
+update_requests = {}
 lock = threading.RLock()
 
 def workspace_path(path):
@@ -29,12 +32,78 @@ def workspace_path(path):
         raise ValueError("Path outside configured workspace")
     return target
 
+
+def detect_installation(executable=None, system=None, home=None, environ=None, frozen=None):
+    """Classify the installed binary separately from its current process privileges."""
+    system = system or platform.system()
+    home = Path.home() if home is None else Path(home)
+    environ = os.environ if environ is None else environ
+    frozen = getattr(sys, "frozen", False) if frozen is None else frozen
+    exe = Path(executable or sys.executable)
+    if not frozen:
+        return {"scope": "source", "method": "python", "path": str(exe),
+                "confidence": "high", "requires_elevation": None}
+    # Pure path comparisons make the platform-specific classifier testable.
+    from pathlib import PureWindowsPath, PurePosixPath
+    path_type = PureWindowsPath if system == "Windows" else PurePosixPath
+    path = path_type(str(exe))
+    def under(root):
+        return bool(root) and path.is_relative_to(path_type(str(root)))
+    if system == "Windows":
+        # The installer writes an explicit registry record for each install mode.
+        if platform.system() == "Windows":
+            import winreg
+            for hive, install_scope in ((winreg.HKEY_CURRENT_USER, "user"),
+                                        (winreg.HKEY_LOCAL_MACHINE, "system")):
+                for flag in (0, winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
+                    try:
+                        with winreg.OpenKey(hive, r"Software\AnyConnector", 0, winreg.KEY_READ | flag) as key:
+                            location, _ = winreg.QueryValueEx(key, "InstallLocation")
+                        if path.parent == path_type(location):
+                            return {"scope": install_scope, "method": "inno", "path": str(exe),
+                                    "confidence": "high", "requires_elevation": install_scope == "system"}
+                    except OSError:
+                        pass
+        if under(environ.get("LOCALAPPDATA")) or under(home):
+            scope, method = "user", "inno_or_portable"
+        elif any(under(environ.get(k)) for k in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "ProgramData")):
+            scope, method = "system", "inno_or_portable"
+        else:
+            scope, method = "unknown", "portable"
+    elif under(home):
+        scope, method = "user", "portable"
+    elif under("/usr/local/bin") or under("/usr/bin") or under("/opt") or under("/Applications"):
+        scope, method = "system", "pkg" if system == "Darwin" else "native_package"
+    else:
+        scope, method = "unknown", "portable"
+    return {"scope": scope, "method": method, "path": str(exe), "confidence": "inferred",
+            "requires_elevation": None if scope == "unknown" else scope == "system"}
+
+@mcp.tool()
+def installation_info() -> dict:
+    """Report installation scope, executable location and current privileges independently."""
+    result = detect_installation()
+    if platform.system() == "Windows":
+        import ctypes
+        try:
+            elevated = bool(ctypes.windll.shell32.IsUserAnAdmin())
+        except OSError:
+            elevated = None
+    else:
+        elevated = os.geteuid() == 0
+        result["effective_uid"] = os.geteuid()
+        result["real_uid"] = os.getuid()
+    result["process_elevated"] = elevated
+    result["installation_requires_elevation"] = result.pop("requires_elevation")
+    return result
+
 @mcp.tool()
 def system_info() -> dict:
     """Return platform and locally configured tools."""
     return {"version": VERSION, "system": platform.system(),
             "architecture": platform.machine(), "release": platform.release(),
-            "workspace": str(workspace), "programs": sorted(programs)}
+            "workspace": str(workspace), "programs": sorted(programs),
+            "installation": installation_info()}
 
 @mcp.tool()
 def start_job(program: str, arguments: list[str], cwd: str = ".") -> dict:
@@ -147,8 +216,22 @@ def check_update() -> dict:
     return {"installed": VERSION, "latest": release["tag_name"], "url": release["html_url"],
             "assets": [{"name": a["name"], "size": a["size"], "digest": a.get("digest")} for a in release["assets"]]}
 
-def installer_name():
+def installer_name(scope=None):
     system, arch = platform.system(), platform.machine().lower()
+    scope = scope or detect_installation()["scope"]
+    if scope in ("source", "unknown"):
+        raise ValueError("Installation scope is not known; use an installed package or a local update")
+    if scope == "user" and system != "Windows":
+        if system == "Darwin" and arch in ("arm64", "aarch64", "x86_64"):
+            return "AnyConnector-macos-" + ("arm64" if arch != "x86_64" else "x64") + "-user"
+        if system == "Linux" and arch in ("amd64", "x86_64"):
+            ids = platform.freedesktop_os_release()
+            names = (ids.get("ID", "") + " " + ids.get("ID_LIKE", "")).split()
+            if any(i in names for i in ("rhel", "fedora", "rocky", "almalinux", "centos")):
+                return "AnyConnector-rhel9-x64-user"
+            if any(i in names for i in ("ubuntu", "debian")):
+                return "AnyConnector-ubuntu-x64-user"
+        raise ValueError("No compatible per-user binary")
     if system == "Windows" and arch in ("amd64", "x86_64"):
         return "AnyConnector-windows-x64-setup.exe"
     if system == "Darwin":
@@ -213,13 +296,104 @@ def stage_update() -> dict:
         return {"installed": VERSION, "latest": None, "status": "no_release"}
     return stage_release(release, installer_name())
 
+@mcp.tool()
+def request_update() -> dict:
+    """Start staging the official matching GitHub release without blocking the MCP request."""
+    info = installation_info()
+    pattern = installer_name(info["scope"])
+    request_id = uuid.uuid4().hex
+    with lock:
+        if any(r["status"] == "running" for r in update_requests.values()):
+            raise ValueError("An update request is already running")
+        update_requests[request_id] = {"status": "running", "installation": info}
+    def worker():
+        try:
+            release = latest_release()
+            result = (stage_release(release, pattern) if release is not None else
+                      {"status": "no_release", "installed": VERSION})
+            result["installation"] = info
+            if result["status"] == "staged":
+                result["next_step"] = "Run AnyConnector --apply-update in a local terminal to review and install."
+        except Exception as exc:
+            result = {"status": "failed", "error": str(exc), "installation": info}
+        with lock:
+            update_requests[request_id] = result
+    threading.Thread(target=worker, daemon=True).start()
+    return {"request_id": request_id, "status": "running", "installation": info}
+
+@mcp.tool()
+def update_status(request_id: str) -> dict:
+    """Get the status of an asynchronous release staging request."""
+    with lock:
+        return dict(update_requests[request_id])
+
+def local_apply_update():
+    """Owner-invoked update; no remote installer execution or privilege elevation."""
+    if not sys.stdin.isatty():
+        raise SystemExit("Run --apply-update in an interactive local terminal.")
+    info = installation_info()
+    scope = info["scope"]
+    release = latest_release()
+    if release is None:
+        print("No published release.")
+        return
+    result = stage_release(release, installer_name(scope))
+    if result["status"] != "staged":
+        print(result["status"])
+        return
+    package = Path(result["path"])
+    print("Update:", result["latest"], "scope:", scope, "verified package:", package)
+    if input("Stop other AnyConnector instances, then type INSTALL to continue: ") != "INSTALL":
+        print("Installation cancelled.")
+        return
+    system = platform.system()
+    if system == "Windows":
+        # Let the standard interactive installer preserve the selected install scope.
+        arg = "/ALLUSERS" if scope == "system" else "/CURRENTUSER"
+        subprocess.Popen([str(package), arg])
+        return
+    if scope == "user":
+        target = Path(info["path"])
+        fd, name = tempfile.mkstemp(dir=target.parent, prefix=".anyconnector-update-")
+        os.close(fd)
+        try:
+            shutil.copyfile(package, name)
+            os.chmod(name, 0o755)
+            os.replace(name, target)
+        finally:
+            Path(name).unlink(missing_ok=True)
+        print("Updated. Restart the connector.")
+        return
+    if system == "Darwin":
+        cmd = ["/usr/sbin/installer", "-pkg", str(package), "-target", "/"]
+    elif package.suffix == ".deb":
+        cmd = ["/usr/bin/apt-get", "install", str(package)]
+    elif package.suffix == ".rpm":
+        cmd = ["/usr/bin/dnf", "install", str(package)]
+    else:
+        raise SystemExit("Unknown system package format.")
+    # A local terminal is required; sudo, if necessary, retains native interactive authorization.
+    if not info["process_elevated"]:
+        cmd.insert(0, "sudo")
+    subprocess.run(cmd, check=True)
+    print("Updated. Restart the connector.")
+
+
 def main():
     global workspace
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--version", action="version", version=VERSION)
+    p.add_argument("--installation-info", action="store_true")
+    p.add_argument("--apply-update", action="store_true")
     p.add_argument("--workspace", type=Path, default=workspace)
     p.add_argument("--program", action="append", default=[], metavar="NAME=ABSOLUTE_PATH")
     args = p.parse_args()
+    if args.installation_info:
+        print(json.dumps(installation_info(), indent=2))
+        return
+    if args.apply_update:
+        local_apply_update()
+        return
     workspace = args.workspace.resolve()
     workspace.mkdir(parents=True, exist_ok=True)
     for item in args.program:
