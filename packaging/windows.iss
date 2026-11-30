@@ -1,7 +1,10 @@
+#ifndef AppVersion
+#define AppVersion "0.2.0"
+#endif
 [Setup]
 AppId=AnyConnector
 AppName=AnyConnector
-AppVersion=0.1.0
+AppVersion={#AppVersion}
 DefaultDirName={autopf}\AnyConnector
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog commandline

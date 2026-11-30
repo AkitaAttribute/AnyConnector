@@ -34,26 +34,27 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          & dist/AnyConnector.exe --version
+          $version = (& dist/AnyConnector.exe --version).Trim()
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($version -notmatch "^\d+\.\d+\.\d+$") { throw "Invalid version" }
           choco install innosetup -y --no-progress
-          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" packaging/windows.iss
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$version" packaging/windows.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: macOS installer
         if: runner.os == 'macOS'
         run: |
-          dist/AnyConnector --version
+          version=$(dist/AnyConnector --version)
           mkdir -p packages root/usr/local/bin
           install -m 755 dist/AnyConnector root/usr/local/bin/AnyConnector
           install -m 755 dist/AnyConnector "packages/AnyConnector-${{ matrix.target }}-user"
-          pkgbuild --root root --identifier com.anyconnector.cli --version 0.1.0 --install-location / "packages/AnyConnector-${{ matrix.target }}.pkg"
+          pkgbuild --root root --identifier com.anyconnector.cli --version "$version" --install-location / "packages/AnyConnector-${{ matrix.target }}.pkg"
       - name: Debian installer
         if: runner.os == 'Linux'
         run: |
-          dist/AnyConnector --version
+          version=$(dist/AnyConnector --version)
           mkdir -p packages root/DEBIAN root/usr/local/bin
           install -m 755 dist/AnyConnector root/usr/local/bin/AnyConnector
-          printf 'Package: anyconnector\nVersion: 0.1.0\nArchitecture: amd64\nMaintainer: AnyConnector\nDescription: Owner-operated MCP development server\n' > root/DEBIAN/control
+          printf 'Package: anyconnector\nVersion: %s\nArchitecture: amd64\nMaintainer: AnyConnector\nDescription: Owner-operated MCP development server\n' "$version" > root/DEBIAN/control
           install -m 755 dist/AnyConnector packages/AnyConnector-ubuntu-x64-user
           dpkg-deb --build --root-owner-group root packages/AnyConnector-ubuntu-x64.deb
       - uses: actions/upload-artifact@v4
@@ -72,11 +73,11 @@ jobs:
       - run: python3.12 -m PyInstaller --clean --noconfirm --onefile --name AnyConnector --collect-all mcp --collect-all uvicorn anyconnector.py
       - name: RPM installer
         run: |
-          dist/AnyConnector --version
+          version=$(dist/AnyConnector --version)
           mkdir -p "$HOME/rpmbuild/SOURCES" "$HOME/rpmbuild/SPECS" packages
           cp dist/AnyConnector "$HOME/rpmbuild/SOURCES/"
           cp packaging/anyconnector.spec "$HOME/rpmbuild/SPECS/"
-          rpmbuild -bb "$HOME/rpmbuild/SPECS/anyconnector.spec"
+          rpmbuild -bb --define "app_version $version" "$HOME/rpmbuild/SPECS/anyconnector.spec"
           cp "$HOME"/rpmbuild/RPMS/x86_64/*.rpm packages/
           install -m 755 dist/AnyConnector packages/AnyConnector-rhel9-x64-user
       - uses: actions/upload-artifact@v4
@@ -85,12 +86,16 @@ jobs:
           path: packages/*
           if-no-files-found: error
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
     needs: [native, rhel]
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    concurrency:
+      group: anyconnector-release
+      cancel-in-progress: false
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: packages
@@ -99,4 +104,15 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release create "${{ github.ref_name }}" packages/* --generate-notes
+        run: |
+          version=$(sed -n 's/^VERSION = "\([0-9.]*\)"$/\1/p' anyconnector.py)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tag="v$version"
+          if [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF_NAME" != "$tag" ]]; then
+            echo "Release tag must match source version"; exit 1
+          fi
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag already exists; increment VERSION for a new release."
+            exit 0
+          fi
+          gh release create "$tag" packages/* --target "$GITHUB_SHA" --generate-notes

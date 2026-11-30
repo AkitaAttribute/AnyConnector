@@ -18,7 +18,7 @@ from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 mcp = FastMCP("AnyConnector")
 workspace = Path.home() / "AnyConnectorWorkspace"
 programs = {}
@@ -36,10 +36,10 @@ def workspace_path(path):
 def detect_installation(executable=None, system=None, home=None, environ=None, frozen=None):
     """Classify the installed binary separately from its current process privileges."""
     system = system or platform.system()
-    home = Path.home() if home is None else Path(home)
+    home = Path.home() if home is None else home
     environ = os.environ if environ is None else environ
     frozen = getattr(sys, "frozen", False) if frozen is None else frozen
-    exe = Path(executable or sys.executable)
+    exe = executable or sys.executable
     if not frozen:
         return {"scope": "source", "method": "python", "path": str(exe),
                 "confidence": "high", "requires_elevation": None}

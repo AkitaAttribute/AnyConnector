@@ -1,5 +1,6 @@
+%{!?app_version:%global app_version 0.2.0}
 Name: anyconnector
-Version: 0.1.0
+Version: %{app_version}
 Release: 1%{?dist}
 Summary: Owner-operated MCP development server
 License: MIT

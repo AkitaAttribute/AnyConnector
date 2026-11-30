@@ -22,4 +22,4 @@ check_update reports the official GitHub release and installer metadata. stage_u
 
 ## Development
 
-Run python -m unittest discover -s tests -v. GitHub Actions builds and smoke-tests standalone executables and uploads installers on pushes, pull requests and manual runs. Tags v* publish a release with SHA-256 checksums once all builds succeed. Update version references before tagging.
+Run python -m unittest discover -s tests -v. GitHub Actions builds and smoke-tests standalone executables and uploads installers on pushes, pull requests and manual runs. Successful main builds publish a GitHub release with SHA-256 checksums for a new VERSION in anyconnector.py; an existing release is never overwritten. A manually created v* tag must match VERSION. Package versions are derived from the executable's version.
