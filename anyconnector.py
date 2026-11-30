@@ -10,6 +10,9 @@ import threading
 import uuid
 import json
 import hashlib
+import time
+from functools import wraps
+import anyio
 import re
 import urllib.error
 import urllib.request
@@ -17,13 +20,54 @@ from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 mcp = FastMCP("AnyConnector")
 workspace = Path.home() / "AnyConnectorWorkspace"
 programs = {}
 jobs = {}
 update_requests = {}
 lock = threading.RLock()
+
+# A quiet window is a scheduling condition, never a command timeout.
+IDLE_SECONDS = 60
+IDLE_POLL_SECONDS = 2
+active_calls = 0
+last_activity = time.monotonic()
+applying_update = False
+
+def tracked_tool(func):
+    """Register an MCP tool and account for its actual invocation lifetime."""
+    @wraps(func)
+    def wrapped(*args, **kwargs):
+        global active_calls, last_activity
+        # Polling update progress must not indefinitely defer the update itself.
+        counts_as_use = func.__name__ != "update_status"
+        with lock:
+            if applying_update:
+                raise RuntimeError("An update is being applied; reconnect afterwards.")
+            active_calls += 1
+            if counts_as_use:
+                last_activity = time.monotonic()
+        try:
+            return func(*args, **kwargs)
+        finally:
+            with lock:
+                active_calls -= 1
+                if counts_as_use:
+                    last_activity = time.monotonic()
+    mcp.tool()(wrapped)
+    # Internal calls do not represent independent MCP invocations.
+    return func
+
+def idle_state(now=None):
+    """Must be called with lock held; report whether a restart is safe."""
+    now = time.monotonic() if now is None else now
+    running = sum(proc.poll() is None for proc, _ in jobs.values())
+    quiet = max(0, now - last_activity)
+    return {"active_calls": active_calls, "running_jobs": running,
+            "quiet_seconds": round(quiet, 1), "required_quiet_seconds": IDLE_SECONDS,
+            "idle": active_calls == 0 and running == 0 and quiet >= IDLE_SECONDS}
+
 
 def workspace_path(path):
     target = (workspace / path).resolve()
@@ -78,7 +122,7 @@ def detect_installation(executable=None, system=None, home=None, environ=None, f
     return {"scope": scope, "method": method, "path": str(exe), "confidence": "inferred",
             "requires_elevation": None if scope == "unknown" else scope == "system"}
 
-@mcp.tool()
+@tracked_tool
 def installation_info() -> dict:
     """Report installation scope, executable location and current privileges independently."""
     result = detect_installation()
@@ -120,14 +164,15 @@ def save_auto_update(enabled):
     finally:
         Path(name).unlink(missing_ok=True)
 
-@mcp.tool()
+@tracked_tool
 def update_settings() -> dict:
     """Read the local owner's update preference and automatic application support."""
     info = installation_info()
     auto = load_settings()["auto_update"]
     return {"auto_update": auto, "scope": info["scope"],
             "automatic_application_supported": automatic_application_supported(info),
-            "apply_on": "next_connector_launch",
+            "apply_on": "idle_after_request_or_next_launch",
+            "idle_seconds": IDLE_SECONDS,
             "setting_command": "AnyConnector --auto-update on or off (local terminal)"}
 
 def automatic_application_supported(info):
@@ -135,7 +180,7 @@ def automatic_application_supported(info):
     return (info["scope"] == "user" and info["process_elevated"] is False
             and platform.system() in ("Linux", "Darwin", "Windows"))
 
-@mcp.tool()
+@tracked_tool
 def system_info() -> dict:
     """Return platform and locally configured tools."""
     return {"version": VERSION, "system": platform.system(),
@@ -143,7 +188,7 @@ def system_info() -> dict:
             "workspace": str(workspace), "programs": sorted(programs),
             "installation": installation_info(), "auto_update": load_settings()["auto_update"]}
 
-@mcp.tool()
+@tracked_tool
 def start_job(program: str, arguments: list[str], cwd: str = ".") -> dict:
     """Start an owner-configured program without an execution deadline."""
     if program not in programs:
@@ -164,7 +209,7 @@ def start_job(program: str, arguments: list[str], cwd: str = ".") -> dict:
         jobs[job_id] = (proc, name)
     return {"job_id": job_id, "pid": proc.pid}
 
-@mcp.tool()
+@tracked_tool
 def job_output(job_id: str, offset: int = 0, max_bytes: int = 65536) -> dict:
     """Read job output and exit status; paginate with next_offset."""
     if offset < 0 or not 1 <= max_bytes <= 262144:
@@ -178,7 +223,7 @@ def job_output(job_id: str, offset: int = 0, max_bytes: int = 65536) -> dict:
     return {"running": code is None, "exit_code": code,
             "next_offset": offset + len(data), "output": data.decode("utf-8", "replace")}
 
-@mcp.tool()
+@tracked_tool
 def stop_job(job_id: str) -> dict:
     """Terminate a tracked process."""
     with lock:
@@ -187,7 +232,7 @@ def stop_job(job_id: str) -> dict:
             proc.terminate()
         return {"exit_code": proc.poll()}
 
-@mcp.tool()
+@tracked_tool
 def forget_job(job_id: str) -> dict:
     """Remove the log of a completed job."""
     with lock:
@@ -198,12 +243,12 @@ def forget_job(job_id: str) -> dict:
         del jobs[job_id]
     return {"removed": True}
 
-@mcp.tool()
+@tracked_tool
 def list_files(path: str = ".") -> list[dict]:
     """List files in the configured workspace."""
     return [{"name": p.name, "directory": p.is_dir()} for p in sorted(workspace_path(path).iterdir())]
 
-@mcp.tool()
+@tracked_tool
 def read_file(path: str, offset: int = 0, max_bytes: int = 65536) -> dict:
     """Read a workspace file as base64 chunks."""
     if offset < 0 or not 1 <= max_bytes <= 262144:
@@ -215,7 +260,7 @@ def read_file(path: str, offset: int = 0, max_bytes: int = 65536) -> dict:
     return {"data_base64": base64.b64encode(data).decode("ascii"),
             "next_offset": offset + len(data), "size": size}
 
-@mcp.tool()
+@tracked_tool
 def write_file(path: str, data_base64: str, offset: int = 0, overwrite: bool = False) -> dict:
     """Write a workspace file using base64 chunks."""
     data = base64.b64decode(data_base64, validate=True)
@@ -245,7 +290,7 @@ def latest_release():
         raise
     return release
 
-@mcp.tool()
+@tracked_tool
 def check_update() -> dict:
     """Check the official GitHub repository for an available release."""
     release = latest_release()
@@ -326,7 +371,7 @@ def stage_release(release, pattern):
             "path": str(target), "sha256": checksum.hexdigest(),
             "next_step": "Stop the connector and install the verified package locally."}
 
-@mcp.tool()
+@tracked_tool
 def stage_update() -> dict:
     """Download and verify the official release installer for local owner installation."""
     release = latest_release()
@@ -334,14 +379,14 @@ def stage_update() -> dict:
         return {"installed": VERSION, "latest": None, "status": "no_release"}
     return stage_release(release, installer_name())
 
-@mcp.tool()
+@tracked_tool
 def request_update() -> dict:
     """Start staging the official matching GitHub release without blocking the MCP request."""
     info = installation_info()
     pattern = installer_name(info["scope"])
     request_id = uuid.uuid4().hex
     with lock:
-        if any(r["status"] == "running" for r in update_requests.values()):
+        if any(r["status"] in ("running", "waiting_for_idle", "applying") for r in update_requests.values()):
             raise ValueError("An update request is already running")
         update_requests[request_id] = {"status": "running", "installation": info}
     def worker():
@@ -353,7 +398,8 @@ def request_update() -> dict:
             if result["status"] == "staged":
                 result["auto_update"] = load_settings()["auto_update"]
                 if result["auto_update"] and automatic_application_supported(info):
-                    result["next_step"] = "Verified update will be applied automatically on the next connector launch."
+                    result["status"] = "waiting_for_idle"
+                    result["next_step"] = "Waiting for no active tool calls, no running jobs, and 60 seconds of inactivity."
                 else:
                     result["next_step"] = "Run AnyConnector --apply-update in a local terminal to review and install."
         except Exception as exc:
@@ -363,11 +409,14 @@ def request_update() -> dict:
     threading.Thread(target=worker, daemon=True).start()
     return {"request_id": request_id, "status": "running", "installation": info}
 
-@mcp.tool()
+@tracked_tool
 def update_status(request_id: str) -> dict:
     """Get the status of an asynchronous release staging request."""
     with lock:
-        return dict(update_requests[request_id])
+        result = dict(update_requests[request_id])
+        if result["status"] == "waiting_for_idle":
+            result["activity"] = idle_state()
+        return result
 
 def install_user_binary(package, target, expected_digest):
     """Replace a Unix user installation atomically after verifying the staged bytes."""
@@ -387,6 +436,92 @@ def install_user_binary(package, target, expected_digest):
     finally:
         Path(name).unlink(missing_ok=True)
 
+def claim_idle_update(now=None):
+    """Atomically reserve a pending update without racing a new tool call."""
+    global applying_update
+    with lock:
+        if applying_update or not idle_state(now)["idle"]:
+            return None
+        for request_id, result in update_requests.items():
+            if result["status"] != "waiting_for_idle":
+                continue
+            current = installation_info()
+            original = result["installation"]
+            if (not load_settings()["auto_update"] or
+                    not automatic_application_supported(current) or
+                    current["path"] != original["path"] or current["scope"] != original["scope"]):
+                result["status"] = "staged"
+                result["next_step"] = "Automatic application disabled or installation changed; use --apply-update locally."
+                continue
+            applying_update = True
+            result["status"] = "applying"
+            return request_id, dict(result)
+        return None
+
+def finish_idle_update(request_id, result, error=None):
+    global applying_update, last_activity
+    with lock:
+        entry = update_requests[request_id]
+        if error is None:
+            entry["status"] = result
+        else:
+            entry["status"] = "failed"
+            entry["error"] = str(error)
+            applying_update = False
+            last_activity = time.monotonic()
+
+def apply_claimed_update(request_id, result):
+    """Apply the owner-enabled, verified release at the idle boundary."""
+    try:
+        if not load_settings()["auto_update"]:
+            raise ValueError("Automatic updates were disabled before application")
+        package = Path(result["path"])
+        info = result["installation"]
+        if platform.system() == "Windows":
+            launch_windows_update(package, result["sha256"])
+            status = "installer_started"
+        else:
+            install_user_binary(package, Path(info["path"]), result["sha256"])
+            status = "installed"
+        finish_idle_update(request_id, status)
+        print("AnyConnector update applied or installer started. Closing idle MCP session; reconnect to load the new version.", file=sys.stderr)
+        return True
+    except Exception as exc:
+        finish_idle_update(request_id, None, exc)
+        print("AnyConnector idle update deferred: " + str(exc), file=sys.stderr)
+        return False
+
+async def serve_with_idle_updates():
+    """Run the MCP transport and monitor for a safe update boundary."""
+    async with anyio.create_task_group() as group:
+        async def monitor():
+            while True:
+                await anyio.sleep(IDLE_POLL_SECONDS)
+                claimed = claim_idle_update()
+                if claimed is not None:
+                    success = await anyio.to_thread.run_sync(apply_claimed_update, *claimed)
+                    if success:
+                        # Exit cleanly rather than reusing an initialized MCP session.
+                        group.cancel_scope.cancel()
+                        return
+        group.start_soon(monitor)
+        try:
+            await mcp.run_stdio_async()
+        finally:
+            group.cancel_scope.cancel()
+
+def launch_windows_update(package, expected_digest):
+    """Launch the standard per-user installer after checking its bytes again."""
+    with package.open("rb") as f:
+        if hashlib.file_digest(f, "sha256").hexdigest() != expected_digest:
+            raise ValueError("Staged installer changed before application")
+    subprocess.Popen([str(package), "/CURRENTUSER", "/SILENT", "/NORESTART",
+                      "/NOCLOSEAPPLICATIONS", "/NORESTARTAPPLICATIONS", "/LOG"],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL,
+                     creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP)
+
+
 def automatic_startup_update():
     """Apply opted-in official releases before accepting any MCP requests."""
     if not load_settings()["auto_update"]:
@@ -405,14 +540,7 @@ def automatic_startup_update():
         if platform.system() == "Windows":
             # The installed executable is locked while running on Windows.
             # The standard installer can proceed after this startup process exits.
-            with package.open("rb") as f:
-                if hashlib.file_digest(f, "sha256").hexdigest() != result["sha256"]:
-                    raise ValueError("Staged installer changed before application")
-            subprocess.Popen([str(package), "/CURRENTUSER", "/SILENT", "/NORESTART",
-                              "/NORESTARTAPPLICATIONS", "/LOG"],
-                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL,
-                             creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP)
+            launch_windows_update(package, result["sha256"])
             print("AnyConnector update installer started; reconnect after it completes.", file=sys.stderr)
             return True
         target = Path(info["path"])
@@ -505,7 +633,7 @@ def main():
         programs[name] = str(path.resolve())
     if automatic_startup_update():
         return
-    mcp.run(transport="stdio")
+    anyio.run(serve_with_idle_updates)
 
 if __name__ == "__main__":
     main()
