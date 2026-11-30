@@ -1,0 +1,99 @@
+name: Build installers
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            target: windows-x64
+          - os: macos-15-intel
+            target: macos-x64
+          - os: macos-15
+            target: macos-arm64
+          - os: ubuntu-22.04
+            target: ubuntu-x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements.txt "pyinstaller>=6.11,<7"
+      - run: python -m unittest discover -s tests -v
+      - run: python -m PyInstaller --clean --noconfirm --onefile --name AnyConnector --collect-all mcp --collect-all uvicorn anyconnector.py
+      - name: Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          & dist/AnyConnector.exe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          choco install innosetup -y --no-progress
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" packaging/windows.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: macOS installer
+        if: runner.os == 'macOS'
+        run: |
+          dist/AnyConnector --version
+          mkdir -p packages root/usr/local/bin
+          install -m 755 dist/AnyConnector root/usr/local/bin/AnyConnector
+          pkgbuild --root root --identifier com.anyconnector.cli --version 0.1.0 --install-location / "packages/AnyConnector-${{ matrix.target }}.pkg"
+      - name: Debian installer
+        if: runner.os == 'Linux'
+        run: |
+          dist/AnyConnector --version
+          mkdir -p packages root/DEBIAN root/usr/local/bin
+          install -m 755 dist/AnyConnector root/usr/local/bin/AnyConnector
+          printf 'Package: anyconnector\nVersion: 0.1.0\nArchitecture: amd64\nMaintainer: AnyConnector\nDescription: Owner-operated MCP development server\n' > root/DEBIAN/control
+          dpkg-deb --build --root-owner-group root packages/AnyConnector-ubuntu-x64.deb
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: packages/*
+          if-no-files-found: error
+  rhel:
+    runs-on: ubuntu-22.04
+    container: rockylinux:9
+    steps:
+      - run: dnf install -y python3.12 python3.12-pip gcc rpm-build git binutils
+      - uses: actions/checkout@v4
+      - run: python3.12 -m pip install -r requirements.txt "pyinstaller>=6.11,<7"
+      - run: python3.12 -m unittest discover -s tests -v
+      - run: python3.12 -m PyInstaller --clean --noconfirm --onefile --name AnyConnector --collect-all mcp --collect-all uvicorn anyconnector.py
+      - name: RPM installer
+        run: |
+          dist/AnyConnector --version
+          mkdir -p "$HOME/rpmbuild/SOURCES" "$HOME/rpmbuild/SPECS" packages
+          cp dist/AnyConnector "$HOME/rpmbuild/SOURCES/"
+          cp packaging/anyconnector.spec "$HOME/rpmbuild/SPECS/"
+          rpmbuild -bb "$HOME/rpmbuild/SPECS/anyconnector.spec"
+          cp "$HOME"/rpmbuild/RPMS/x86_64/*.rpm packages/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rhel9-x64
+          path: packages/*
+          if-no-files-found: error
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [native, rhel]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: packages
+          merge-multiple: true
+      - run: cd packages && sha256sum * > SHA256SUMS.txt
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "${{ github.ref_name }}" packages/* --generate-notes
